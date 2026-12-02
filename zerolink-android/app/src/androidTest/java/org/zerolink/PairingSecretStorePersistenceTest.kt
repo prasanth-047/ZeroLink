@@ -13,7 +13,6 @@ import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.test.InstrumentationTestCase
-import android.view.accessibility.AccessibilityNodeInfo
 import java.io.File
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -23,6 +22,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.SecureRandom
 import java.security.KeyStore
+import java.util.zip.CRC32
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -36,6 +36,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import org.zerolink.media.PhotoAccess
+import org.zerolink.media.PhotoCatalogReader
+import org.zerolink.protocol.CatalogItem
+import org.zerolink.protocol.FrameHeaderValidator
+import org.zerolink.protocol.ZeroLinkProtocol
 import org.zerolink.jni.ZeroLinkNative
 import org.zerolink.clipboard.ZeroClipboardManager
 import org.zerolink.notifications.CachedReplyAction
@@ -84,6 +88,101 @@ class PairingSecretStorePersistenceTest : InstrumentationTestCase() {
         assertTrue(PhotoAccess.hasImageAccess(Build.VERSION_CODES.UPSIDE_DOWN_CAKE, false, true))
         assertFalse(PhotoAccess.hasPartialImageAccess(Build.VERSION_CODES.UPSIDE_DOWN_CAKE, true, true))
         assertTrue(PhotoAccess.hasPartialImageAccess(Build.VERSION_CODES.UPSIDE_DOWN_CAKE, false, true))
+    }
+
+    fun testPhotoCatalogReaderBuildsWindowsItemsFromMediaStore() {
+        val appContext = instrumentation.targetContext
+        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        val hadPermission = appContext.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+        val resolver = appContext.contentResolver
+        val imageBytes = ByteArray(64) { index -> (index * 7).toByte() }
+        var imageUri: android.net.Uri? = null
+        var grantedPermission = false
+        try {
+            if (!hadPermission) {
+                instrumentation.uiAutomation.grantRuntimePermission(appContext.packageName, permission)
+                grantedPermission = true
+            }
+
+            val insertedImage = insertSyntheticImage(resolver, imageBytes)
+            imageUri = insertedImage
+            val imageId = requireNotNull(insertedImage.lastPathSegment)
+            val catalog = PhotoCatalogReader.latest(resolver)
+            val item = requireNotNull(catalog.firstOrNull { it.fileId == imageId }) {
+                "Newest MediaStore image should appear in the catalog"
+            }
+
+            assertTrue(item.relativePath.startsWith("Camera/zerolink-range-"))
+            assertTrue(item.relativePath.endsWith(".jpg"))
+            assertEquals(imageBytes.size.toLong(), item.fileSize)
+            assertEquals("image/jpeg", item.mimeType)
+            assertFalse(item.isDirectory)
+            val nowMs = System.currentTimeMillis()
+            assertTrue(
+                "MediaStore modification time should be represented in milliseconds",
+                item.modifiedTimestamp in (nowMs - 120_000L)..(nowMs + 120_000L)
+            )
+            assertTrue("Photo catalog must remain bounded", catalog.size <= PhotoCatalogReader.MAX_ITEMS)
+        } finally {
+            imageUri?.let { resolver.delete(it, null, null) }
+            if (grantedPermission) {
+                instrumentation.uiAutomation.revokeRuntimePermission(appContext.packageName, permission)
+            }
+        }
+    }
+
+    fun testPhotoCatalogMatchesWindowsWireFormatGoldenVector() {
+        val catalog = ZeroLinkProtocol.serializeFileCatalog(
+            "ZeroLink Photos",
+            listOf(
+                CatalogItem(
+                    fileId = "17",
+                    relativePath = "Camera/a.jpg",
+                    fileSize = 1000,
+                    modifiedTimestamp = 1_700_000_000_000,
+                    mimeType = "image/jpeg",
+                    isDirectory = false
+                )
+            )
+        )
+        val encoded = catalog.joinToString("") { byte ->
+            (byte.toInt() and 0xff).toString(16).padStart(2, '0')
+        }
+
+        assertEquals(
+            "000f5a65726f4c696e6b2050686f746f73000000010000002f00000000000003e80000018bcfe568000000023137000c43616d6572612f612e6a7067000a696d6167652f6a706567",
+            encoded
+        )
+    }
+
+    fun testFrameHeaderValidatorMatchesRustAndRejectsMalformedHeaders() {
+        val rustHandshakeHeader = byteArrayOf(
+            0x5a, 0x4c, 0x01, 0x01,
+            0x00, 0x00, 0x00, 0x58,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xd6.toByte(), 0x4c, 0x30, 0x19
+        )
+        val parsed = requireNotNull(FrameHeaderValidator.parse(rustHandshakeHeader))
+        assertEquals(0x01, parsed.packetType)
+        assertEquals(88, parsed.payloadLength)
+        assertEquals(0L, parsed.sequence)
+
+        val badCrc = rustHandshakeHeader.copyOf().apply {
+            this[lastIndex] = (this[lastIndex].toInt() xor 0x01).toByte()
+        }
+        assertNull(FrameHeaderValidator.parse(badCrc))
+        assertNull(FrameHeaderValidator.parse(serializeTestFrameHeader(version = 2)))
+        assertNull(FrameHeaderValidator.parse(serializeTestFrameHeader(packetType = 0x0F)))
+        assertNull(
+            FrameHeaderValidator.parse(
+                serializeTestFrameHeader(payloadLength = FrameHeaderValidator.MAX_PAYLOAD_SIZE + 1)
+            )
+        )
+        assertNull(FrameHeaderValidator.parse(ByteArray(FrameHeaderValidator.HEADER_SIZE - 1)))
     }
 
     fun testRemoteClipboardDecodesOnlyPlainTextFormat() {
@@ -215,24 +314,16 @@ class PairingSecretStorePersistenceTest : InstrumentationTestCase() {
                 }
             }
 
-            val deadline = SystemClock.uptimeMillis() + 5_000L
-            var rejectButton: AccessibilityNodeInfo? = null
-            while (rejectButton == null && SystemClock.uptimeMillis() < deadline) {
-                instrumentation.waitForIdleSync()
-                val root = instrumentation.uiAutomation.rootInActiveWindow
-                if (root != null) {
-                    rejectButton = root.findAccessibilityNodeInfosByText("Reject")
-                        .firstOrNull { it.isClickable }
-                    root.recycle()
-                }
-                if (rejectButton == null) SystemClock.sleep(50L)
+            var rejectButtonText: CharSequence? = null
+            var rejectButtonClicked = false
+            instrumentation.runOnMainSync {
+                val rejectButton = dialog?.getButton(AlertDialog.BUTTON_NEGATIVE)
+                rejectButtonText = rejectButton?.text
+                rejectButtonClicked = rejectButton?.performClick() == true
             }
 
-            assertNotNull("Pairing approval dialog did not expose its Reject button", rejectButton)
-            assertTrue(
-                "Reject button could not be activated",
-                rejectButton!!.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            )
+            assertEquals("The pairing dialog must expose its Reject action", "Reject", rejectButtonText)
+            assertTrue("Reject button could not be activated", rejectButtonClicked)
             assertTrue("Reject button did not resolve the approval callback", callback.await(3, TimeUnit.SECONDS))
             assertEquals("Reject must return false", false, decision.get())
         } finally {
@@ -452,6 +543,23 @@ class PairingSecretStorePersistenceTest : InstrumentationTestCase() {
             resolver.delete(uri, null, null)
             throw error
         }
+    }
+
+    private fun serializeTestFrameHeader(
+        version: Int = FrameHeaderValidator.PROTOCOL_VERSION,
+        packetType: Int = 0x01,
+        payloadLength: Int = 0,
+        sequence: Long = 0L
+    ): ByteArray {
+        val buffer = ByteBuffer.allocate(FrameHeaderValidator.HEADER_SIZE).order(ByteOrder.BIG_ENDIAN)
+        buffer.putShort(FrameHeaderValidator.MAGIC.toShort())
+        buffer.put(version.toByte())
+        buffer.put(packetType.toByte())
+        buffer.putInt(payloadLength)
+        buffer.putLong(sequence)
+        val crc = CRC32().apply { update(buffer.array(), 0, 16) }
+        buffer.putInt(crc.value.toInt())
+        return buffer.array()
     }
 
     private fun cryptBulk(mode: Int, key: ByteArray, nonce: ByteArray, aad: ByteArray, data: ByteArray): ByteArray {

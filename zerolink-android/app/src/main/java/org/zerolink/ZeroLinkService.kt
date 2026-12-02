@@ -11,7 +11,6 @@ import android.media.projection.MediaProjection
 import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
-import android.provider.MediaStore
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
@@ -28,10 +27,10 @@ import org.zerolink.clipboard.ZeroClipboardManager
 import org.zerolink.media.H265ScreenEncoder
 import org.zerolink.media.MediaControlReceiver
 import org.zerolink.media.PhotoAccess
+import org.zerolink.media.PhotoCatalogReader
 import org.zerolink.network.NetworkTransportBridge
 import org.zerolink.notifications.NotificationActionCache
 import org.zerolink.notifications.ZeroNotificationListener
-import org.zerolink.protocol.CatalogItem
 import org.zerolink.protocol.MediaCommand
 import org.zerolink.protocol.MediaState
 import org.zerolink.protocol.WifiWakePayload
@@ -304,41 +303,11 @@ class ZeroLinkService : Service() {
             return false
         }
 
-        val items = mutableListOf<CatalogItem>()
-        try {
-            val projection = arrayOf(
-                MediaStore.Images.Media._ID,
-                MediaStore.Images.Media.DISPLAY_NAME,
-                MediaStore.Images.Media.SIZE,
-                MediaStore.Images.Media.DATE_MODIFIED,
-                MediaStore.Images.Media.MIME_TYPE
-            )
-            val cursor = contentResolver.query(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                projection,
-                null,
-                null,
-                "${MediaStore.Images.Media.DATE_MODIFIED} DESC"
-            )
-            cursor?.use { c ->
-                val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-                val nameCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
-                val sizeCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
-                val dateCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
-                val mimeCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.MIME_TYPE)
-                var count = 0
-                while (c.moveToNext() && count < 25) {
-                    val id = c.getLong(idCol).toString()
-                    val name = c.getString(nameCol) ?: "IMG_${id}.jpg"
-                    val size = c.getLong(sizeCol)
-                    val date = c.getLong(dateCol) * 1000L
-                    val mime = c.getString(mimeCol) ?: "image/jpeg"
-                    items.add(CatalogItem(id, "Camera/$name", size, date, mime, false))
-                    count++
-                }
-            }
+        val items = try {
+            PhotoCatalogReader.latest(contentResolver)
         } catch (e: Exception) {
             Log.w(TAG, "MediaStore scan error: ${e.message}")
+            emptyList()
         }
 
         val payload = ZeroLinkProtocol.serializeFileCatalog("ZeroLink Photos", items)

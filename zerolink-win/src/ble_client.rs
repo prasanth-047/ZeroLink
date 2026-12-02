@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 #[cfg(not(test))]
 use zerolink_core::crypto::pairing_code;
 use zerolink_core::crypto::{
-    generate_salt, pairing_auth_tag, KeyExchange, SessionCipher, SessionRole,
+    constant_time_tag_eq, generate_salt, pairing_auth_tag, KeyExchange, SessionCipher, SessionRole,
 };
 use zerolink_core::error::{Result, ZeroLinkError};
 use zerolink_core::framing::{Frame, PacketType};
@@ -27,7 +27,7 @@ use zerolink_core::protocol::{
 const ZEROLINK_UUID_16: u16 = 0xFE2C;
 type PendingHandshake = Arc<Mutex<Option<(KeyExchange, [u8; 32])>>>;
 
-pub struct BleL2capClient {
+pub struct PairedPeerSession {
     device_address: Arc<Mutex<u64>>,
     psm: Arc<Mutex<u16>>,
     cipher: Arc<Mutex<Option<SessionCipher>>>,
@@ -38,7 +38,7 @@ pub struct BleL2capClient {
 }
 
 #[allow(dead_code)]
-impl BleL2capClient {
+impl PairedPeerSession {
     pub fn new(device_address: u64, psm: u16) -> Self {
         let (pairing_secret, pairing_store_error) =
             match crate::pairing_store::load_pairing_secret() {
@@ -233,10 +233,12 @@ impl BleL2capClient {
         let stored_pairing_secret = *self.pairing_secret.lock().await;
         match stored_pairing_secret {
             Some(secret)
-                if pairing_auth_tag(&secret, b"server", &server_pairing_transcript)
-                    == reply.pairing_auth_tag => {}
+                if constant_time_tag_eq(
+                    &pairing_auth_tag(&secret, b"server", &server_pairing_transcript),
+                    &reply.pairing_auth_tag,
+                ) => {}
             Some(_) => return Err(ZeroLinkError::AuthenticationFailed),
-            None if reply.pairing_auth_tag == [0u8; 16] => {}
+            None if constant_time_tag_eq(&reply.pairing_auth_tag, &[0u8; 16]) => {}
             None => return Err(ZeroLinkError::AuthenticationFailed),
         }
         let session_cipher = kx.complete_handshake(
@@ -248,7 +250,10 @@ impl BleL2capClient {
         transcript.extend_from_slice(&client_public_key);
         transcript.extend_from_slice(&salt);
         transcript.extend_from_slice(&reply.server_ephemeral_pubkey);
-        if session_cipher.key_confirmation_tag(&transcript) != reply.auth_tag {
+        if !constant_time_tag_eq(
+            &session_cipher.key_confirmation_tag(&transcript),
+            &reply.auth_tag,
+        ) {
             return Err(ZeroLinkError::AuthenticationFailed);
         }
 
@@ -415,15 +420,15 @@ impl BleL2capClient {
 
 #[cfg(test)]
 mod tests {
-    use super::BleL2capClient;
+    use super::PairedPeerSession;
     use std::sync::Arc;
     use tokio::sync::{mpsc, Mutex};
-    use zerolink_core::crypto::{pairing_auth_tag, KeyExchange, SessionRole};
+    use zerolink_core::crypto::{pairing_auth_tag, KeyExchange, SessionCipher, SessionRole};
     use zerolink_core::framing::{Frame, PacketType};
     use zerolink_core::protocol::{HandshakeInitPayload, HandshakeReplyPayload};
 
-    fn client_with_pairing_secret(secret: [u8; 32]) -> BleL2capClient {
-        BleL2capClient {
+    fn client_with_pairing_secret(secret: [u8; 32]) -> PairedPeerSession {
+        PairedPeerSession {
             device_address: Arc::new(Mutex::new(0)),
             psm: Arc::new(Mutex::new(0)),
             cipher: Arc::new(Mutex::new(None)),
@@ -435,12 +440,13 @@ mod tests {
     }
 
     async fn server_reply(
-        client: &BleL2capClient,
+        client: &PairedPeerSession,
         pairing_proof_secret: [u8; 32],
     ) -> (
         Vec<u8>,
         mpsc::UnboundedSender<Vec<u8>>,
         mpsc::UnboundedReceiver<Vec<u8>>,
+        SessionCipher,
     ) {
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
         client.initiate_handshake(&outbound_tx).await.unwrap();
@@ -481,7 +487,7 @@ mod tests {
             ),
         };
 
-        (reply.serialize(), outbound_tx, outbound_rx)
+        (reply.serialize(), outbound_tx, outbound_rx, server_cipher)
     }
 
     #[tokio::test]
@@ -489,7 +495,7 @@ mod tests {
         let trusted_secret = [0xA5; 32];
         let wrong_secret = [0x5A; 32];
         let client = client_with_pairing_secret(trusted_secret);
-        let (reply, outbound_tx, mut outbound_rx) = server_reply(&client, wrong_secret).await;
+        let (reply, outbound_tx, mut outbound_rx, _) = server_reply(&client, wrong_secret).await;
 
         let error = client
             .complete_handshake(&reply, &outbound_tx)
@@ -505,10 +511,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paired_handshake_rejects_a_mismatched_key_confirmation_tag() {
+        let trusted_secret = [0xA5; 32];
+        let client = client_with_pairing_secret(trusted_secret);
+        let (reply, outbound_tx, mut outbound_rx, _) = server_reply(&client, trusted_secret).await;
+        let mut reply = HandshakeReplyPayload::deserialize(&reply).unwrap();
+        reply.auth_tag[0] ^= 0x01;
+
+        let error = client
+            .complete_handshake(&reply.serialize(), &outbound_tx)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            zerolink_core::error::ZeroLinkError::AuthenticationFailed
+        ));
+        assert!(!client.is_session_active().await);
+        assert!(outbound_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn paired_handshake_accepts_a_matching_persisted_secret() {
         let trusted_secret = [0xA5; 32];
         let client = client_with_pairing_secret(trusted_secret);
-        let (reply, outbound_tx, mut confirmation_rx) = server_reply(&client, trusted_secret).await;
+        let (reply, outbound_tx, mut confirmation_rx, mut server_cipher) =
+            server_reply(&client, trusted_secret).await;
         let result = client.complete_handshake(&reply, &outbound_tx).await;
 
         assert_eq!(result.unwrap(), "test Android peer");
@@ -519,5 +547,24 @@ mod tests {
         assert_eq!(confirmation.header.packet_type, PacketType::Handshake);
         assert_eq!(confirmation.header.sequence, 1);
         assert_eq!(confirmation.payload.first(), Some(&0x02));
+
+        *client.pairing_secret.lock().await = None;
+        client
+            .send_packet(PacketType::Signaling, &[0x50, 0x03], &outbound_tx)
+            .await
+            .expect("active session must still be able to acknowledge a forget retry");
+        let acknowledgement_bytes = confirmation_rx.recv().await.unwrap();
+        let (acknowledgement, consumed) =
+            Frame::try_parse(&acknowledgement_bytes).unwrap().unwrap();
+        assert_eq!(consumed, acknowledgement_bytes.len());
+        assert_eq!(acknowledgement.header.packet_type, PacketType::Signaling);
+        let acknowledgement_plaintext = server_cipher
+            .decrypt(
+                acknowledgement.header.sequence,
+                &acknowledgement.payload,
+                &[PacketType::Signaling as u8],
+            )
+            .unwrap();
+        assert_eq!(acknowledgement_plaintext, [0x50, 0x03]);
     }
 }

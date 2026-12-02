@@ -1,6 +1,8 @@
 # ZeroLink Architecture & Protocol Specification
 **Codename:** `zerolink-core`  
-**Revision:** 1.0.0 (Production Blueprint)
+**Revision:** 1.0.0 (Target Architecture; implementation status below)
+
+> **Implementation status (2026-11-29):** this document describes the target design, not a fully implemented transport. The Android app advertises and hosts an L2CAP CoC server. Windows currently discovers that advertisement and reads the PSM, but has no code that opens or uses an L2CAP channel; the verified paired path is TCP. Windows' documented user-mode Bluetooth socket protocol is RFCOMM, and its raw L2CAP client path is exposed through the kernel profile-driver interface. A user-mode BLE GATT control transport is the practical app-only option to evaluate; bulk photo ranges can remain on the encrypted Wi-Fi TCP socket. See Microsoft's [Bluetooth socket API](https://learn.microsoft.com/en-us/windows/win32/bluetooth/bluetooth-and-socket), [L2CAP client driver guidance](https://learn.microsoft.com/en-us/windows-hardware/drivers/bluetooth/creating-a-l2cap-client-connection-to-a-remote-device), and [GATT client API](https://learn.microsoft.com/en-us/windows/uwp/devices-sensors/gatt-client).
 
 ---
 
@@ -63,7 +65,7 @@ zerolink/
     ├── Cargo.toml
     └── src/
         ├── main.rs                 # Win32 service entrypoint & message loop
-        ├── ble_client.rs           # Windows.Devices.Bluetooth L2CAP client
+        ├── ble_client.rs           # BLE advertisement discovery and paired peer session; no L2CAP channel yet
         ├── clipboard.rs            # WM_CLIPBOARDUPDATE listener & injector
         ├── notifications.rs        # Native WinRT Toast notifications
         ├── cloud_filter.rs         # Cloud Filter API (cldapi.dll) virtual drive
@@ -114,7 +116,9 @@ stateDiagram-v2
 
 ---
 
-## 4. BLE L2CAP Connection-Oriented Channels (CoC)
+## 4. Planned BLE L2CAP Connection-Oriented Channels (CoC)
+
+The following CoC details describe the original target only. They are not a claim that the current Windows daemon connects over L2CAP; see the implementation status note above.
 
 Standard BLE GATT imposes high overhead: 3-byte ATT header per 20–244 byte MTU, attribute table queries, and connection interval negotiations for every write.
 

@@ -22,7 +22,7 @@ pub(crate) mod pairing_store;
 mod screen_viewer;
 mod ui;
 
-use ble_client::BleL2capClient;
+use ble_client::PairedPeerSession;
 use bulk_client::EphemeralBulkClient;
 use clipboard::ClipboardManager;
 use cloud_filter::{
@@ -53,6 +53,14 @@ enum BulkSessionEvent {
     TimedOut(String),
 }
 
+#[derive(Default)]
+struct BulkWakeState {
+    pending: VecDeque<CloudFetchRequest>,
+    active_token: Option<String>,
+    waiting_for_ack: bool,
+    waiting_for_fetch: Option<CloudFetchIdentity>,
+}
+
 fn create_bulk_session_token() -> String {
     generate_salt()
         .iter()
@@ -63,11 +71,11 @@ fn create_bulk_session_token() -> String {
 fn remove_fully_cancelled_fetches(
     pending: &mut VecDeque<CloudFetchRequest>,
     cancellation: &CloudFetchCancellation,
-) -> Vec<CloudFetchIdentity> {
+) -> Vec<CloudFetchRequest> {
     let mut removed = Vec::new();
     pending.retain(|request| {
         if request.is_fully_cancelled_by(cancellation) {
-            removed.push(request.identity());
+            removed.push(request.clone());
             false
         } else {
             true
@@ -77,7 +85,7 @@ fn remove_fully_cancelled_fetches(
 }
 
 async fn send_bulk_wake(
-    ble_client: &BleL2capClient,
+    ble_client: &PairedPeerSession,
     raw_sender: &mpsc::UnboundedSender<Vec<u8>>,
 ) -> zerolink_core::error::Result<String> {
     let token = create_bulk_session_token();
@@ -101,61 +109,63 @@ async fn fetch_bulk_range_cancellable(
     cancel_receiver: oneshot::Receiver<()>,
 ) -> Option<zerolink_core::error::Result<(u64, Vec<u8>)>> {
     let mut bulk_client = EphemeralBulkClient::new();
-    let transfer = async {
-        timeout(
-            Duration::from_secs(8),
-            bulk_client.connect_ephemeral(address),
-        )
-        .await
-        .map_err(|_| {
-            zerolink_core::error::ZeroLinkError::ConnectionError(
-                "Bulk socket connect timed out".into(),
-            )
-        })??;
-        timeout(
-            Duration::from_secs(20),
-            bulk_client.fetch_file_chunk(
-                &request.file_id,
-                token,
-                request.offset as u64,
-                request.length,
-            ),
-        )
-        .await
-        .map_err(|_| {
-            zerolink_core::error::ZeroLinkError::ConnectionError(
-                "Bulk file request timed out".into(),
-            )
-        })?
-    };
-
-    let result = tokio::select! {
+    let mut cancel_receiver = cancel_receiver;
+    let connect_result = tokio::select! {
         biased;
-        _ = cancel_receiver => None,
-        result = transfer => Some(result),
+        _ = &mut cancel_receiver => {
+            bulk_client.teardown();
+            return None;
+        }
+        result = timeout(Duration::from_secs(8), bulk_client.connect_ephemeral(address)) => result,
+    };
+    let connect_result = match connect_result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(zerolink_core::error::ZeroLinkError::ConnectionError(
+            "Bulk socket connect timed out".into(),
+        )),
+    };
+    if let Err(error) = connect_result {
+        bulk_client.teardown();
+        return Some(Err(error));
+    }
+
+    let transfer_result = timeout(
+        Duration::from_secs(20),
+        bulk_client.fetch_file_chunk_cancellable(
+            &request.file_id,
+            token,
+            request.offset as u64,
+            request.length,
+            cancel_receiver,
+        ),
+    )
+    .await;
+    let result = match transfer_result {
+        Ok(result) => result,
+        Err(_) => Some(Err(zerolink_core::error::ZeroLinkError::ConnectionError(
+            "Bulk file request timed out".into(),
+        ))),
     };
     bulk_client.teardown();
     result
 }
 
 async fn start_next_bulk_wake(
-    pending: &mut VecDeque<CloudFetchRequest>,
-    active_token: &mut Option<String>,
-    waiting_for_ack: &mut bool,
-    waiting_request: &mut Option<CloudFetchIdentity>,
-    ble_client: &Arc<BleL2capClient>,
+    state: &mut BulkWakeState,
+    ble_client: &Arc<PairedPeerSession>,
     raw_sender: &mpsc::UnboundedSender<Vec<u8>>,
     event_sender: &mpsc::UnboundedSender<BulkSessionEvent>,
     cloud_drive: &Arc<tokio::sync::Mutex<CloudFilterVirtualDrive>>,
 ) {
-    if active_token.is_some() || pending.is_empty() {
+    if state.active_token.is_some() || state.pending.is_empty() {
         return;
     }
     match send_bulk_wake(ble_client, raw_sender).await {
         Ok(token) => {
-            *waiting_request = pending.front().map(CloudFetchRequest::identity);
-            *active_token = Some(token.clone());
-            *waiting_for_ack = true;
+            state.waiting_for_fetch = state.pending.front().map(CloudFetchRequest::identity);
+            state.active_token = Some(token.clone());
+            state.waiting_for_ack = true;
             let timeout_sender = event_sender.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(40)).await;
@@ -163,10 +173,10 @@ async fn start_next_bulk_wake(
             });
         }
         Err(error) => {
-            *waiting_request = None;
+            state.waiting_for_fetch = None;
             tracing::warn!("Could not request Android bulk transfer: {error}");
             let drive = cloud_drive.lock().await;
-            while let Some(request) = pending.pop_front() {
+            while let Some(request) = state.pending.pop_front() {
                 if let Err(error) = drive.fail_fetch(&request) {
                     tracing::warn!("Could not fail Cloud Files request: {error}");
                 }
@@ -228,7 +238,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cloud_drive_shared = Arc::new(tokio::sync::Mutex::new(cloud_drive));
 
     // 4. Initialize BLE L2CAP Client and WinRT BLE Advertisement Watcher
-    let ble_client = Arc::new(BleL2capClient::new(0, 0x1001));
+    let ble_client = Arc::new(PairedPeerSession::new(0, 0x1001));
     if let Err(e) = ble_client.start_advertisement_watcher(discovery_tx).await {
         tracing::warn!("WinRT BLE Advertisement Watcher warning: {}", e);
     }
@@ -456,10 +466,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_media_state: Option<MediaStatePayload> = None;
     let mut screen_viewer: Option<ScreenViewerWindow> = None;
     let mut pending_forget_ack = false;
-    let mut pending_cloud_fetches = VecDeque::<CloudFetchRequest>::new();
-    let mut active_bulk_token: Option<String> = None;
-    let mut waiting_for_bulk_ack = false;
-    let mut waiting_for_fetch: Option<CloudFetchIdentity> = None;
+    let mut bulk_wake = BulkWakeState::default();
     let mut active_fetch_cancellations =
         HashMap::<CloudFetchIdentity, (CloudFetchRequest, oneshot::Sender<()>)>::new();
 
@@ -614,14 +621,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(fetch_event) = wake_rx.recv() => {
                     match fetch_event {
                         CloudFilterEvent::Fetch(fetch_request) => {
-                            pending_cloud_fetches.push_back(fetch_request);
-                            if active_bulk_token.is_none() {
+                            bulk_wake.pending.push_back(fetch_request);
+                            if bulk_wake.active_token.is_none() {
                                 ui_for_events.log("⚡ Cloud Files requested a phone photo; waking Wi-Fi");
                                 start_next_bulk_wake(
-                                    &mut pending_cloud_fetches,
-                                    &mut active_bulk_token,
-                                    &mut waiting_for_bulk_ack,
-                                    &mut waiting_for_fetch,
+                                    &mut bulk_wake,
                                     &ble_dispatch,
                                     &raw_ble_sender,
                                     &bulk_event_tx,
@@ -631,35 +635,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         CloudFilterEvent::Cancel(cancellation) => {
                             let removed_fetches = remove_fully_cancelled_fetches(
-                                &mut pending_cloud_fetches,
+                                &mut bulk_wake.pending,
                                 &cancellation,
                             );
-                            let waiting_fetch_cancelled = waiting_for_fetch
-                                .is_some_and(|identity| removed_fetches.contains(&identity));
+                            let waiting_fetch_cancelled = bulk_wake.waiting_for_fetch
+                                .is_some_and(|identity| {
+                                    removed_fetches
+                                        .iter()
+                                        .any(|request| request.identity() == identity)
+                                });
+
+                            if !removed_fetches.is_empty() {
+                                let drive = cloud_drive_dispatch.lock().await;
+                                for request in &removed_fetches {
+                                    if let Err(error) = drive.fail_fetch(request) {
+                                        tracing::warn!(
+                                            "Could not fail cancelled Cloud Files request: {error}"
+                                        );
+                                    }
+                                }
+                            }
 
                             if waiting_fetch_cancelled {
-                                active_bulk_token = None;
-                                waiting_for_bulk_ack = false;
-                                waiting_for_fetch = None;
+                                bulk_wake.active_token = None;
+                                bulk_wake.waiting_for_ack = false;
+                                bulk_wake.waiting_for_fetch = None;
                             }
 
                             let active_fetch_cancelled = active_fetch_cancellations
                                 .get(&cancellation.identity)
                                 .is_some_and(|(request, _)| request.is_fully_cancelled_by(&cancellation));
                             if active_fetch_cancelled {
-                                if let Some((_, cancel_sender)) = active_fetch_cancellations
+                                if let Some((request, cancel_sender)) = active_fetch_cancellations
                                     .remove(&cancellation.identity)
                                 {
-                                    let _ = cancel_sender.send(());
+                                    if cancel_sender.send(()).is_ok() {
+                                        let drive = cloud_drive_dispatch.lock().await;
+                                        if let Err(error) = drive.fail_fetch(&request) {
+                                            tracing::warn!(
+                                                "Could not fail cancelled Cloud Files request: {error}"
+                                            );
+                                        }
+                                    }
                                 }
                             }
 
                             if waiting_fetch_cancelled {
                                 start_next_bulk_wake(
-                                    &mut pending_cloud_fetches,
-                                    &mut active_bulk_token,
-                                    &mut waiting_for_bulk_ack,
-                                    &mut waiting_for_fetch,
+                                    &mut bulk_wake,
                                     &ble_dispatch,
                                     &raw_ble_sender,
                                     &bulk_event_tx,
@@ -674,29 +697,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     match event {
                         BulkSessionEvent::Completed(token, identity)
                         | BulkSessionEvent::Cancelled(token, identity)
-                            if active_bulk_token.as_deref() == Some(token.as_str()) => {
+                            if bulk_wake.active_token.as_deref() == Some(token.as_str()) => {
                             active_fetch_cancellations.remove(&identity);
-                            active_bulk_token = None;
-                            waiting_for_bulk_ack = false;
+                            bulk_wake.active_token = None;
+                            bulk_wake.waiting_for_ack = false;
                             start_next_bulk_wake(
-                                &mut pending_cloud_fetches,
-                                &mut active_bulk_token,
-                                &mut waiting_for_bulk_ack,
-                                &mut waiting_for_fetch,
+                                &mut bulk_wake,
                                 &ble_dispatch,
                                 &raw_ble_sender,
                                 &bulk_event_tx,
                                 &cloud_drive_dispatch,
                             ).await;
                         }
-                        BulkSessionEvent::TimedOut(token) if waiting_for_bulk_ack && active_bulk_token.as_deref() == Some(token.as_str()) => {
+                        BulkSessionEvent::TimedOut(token) if bulk_wake.waiting_for_ack && bulk_wake.active_token.as_deref() == Some(token.as_str()) => {
                             tracing::warn!("Android bulk-transfer wake timed out");
                             ui_for_events.log("⚠️ Phone photo transfer timed out");
-                            active_bulk_token = None;
-                            waiting_for_bulk_ack = false;
-                            waiting_for_fetch = None;
+                            bulk_wake.active_token = None;
+                            bulk_wake.waiting_for_ack = false;
+                            bulk_wake.waiting_for_fetch = None;
                             let drive = cloud_drive_dispatch.lock().await;
-                            while let Some(request) = pending_cloud_fetches.pop_front() {
+                            while let Some(request) = bulk_wake.pending.pop_front() {
                                 if let Err(error) = drive.fail_fetch(&request) {
                                     tracing::warn!("Could not fail timed-out Cloud Files request: {error}");
                                 }
@@ -724,10 +744,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "ZeroLink BLE peer discovered (PSM: 0x{:04X})",
                         psm
                     );
-                    ui_for_events.log("📡 Discovered a ZeroLink BLE peer");
-                    ui_for_events.update_device_status(&name, 100, false);
+                    ui_for_events.log("📡 Discovered a ZeroLink BLE advertisement; Windows BLE data transport is not connected");
+                    if !ble_dispatch.is_session_active().await {
+                        ui_for_events.update_device_status(&name, 0, false);
+                    }
                     ble_dispatch.update_device_target(address, psm).await;
-                    let _ = ble_dispatch.initiate_handshake(&raw_ble_sender).await;
+                    // The advertisement watcher only discovers the peer. There is no Windows
+                    // L2CAP/GATT data channel yet. Sending a handshake through raw_ble_sender
+                    // here would forward it to the active TCP writer and reset that session's
+                    // shared handshake/cipher state.
                 }
 
                 // Inbound decrypted packet dispatch pipeline
@@ -737,7 +762,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if packet.payload == [0x50, 0x01] {
                                 ui_for_events.log("🔐 Android approved the same pairing code. This device is now paired.");
                                 ui_for_events.update_device_status("Paired Android device", 100, true);
-                            } else if packet.payload == [0x50, 0x02] && ble_dispatch.is_paired().await {
+                            } else if packet.payload == [0x50, 0x02] {
+                                // Forget is idempotent on the active encrypted session: if the
+                                // first acknowledgement was lost, the peer may already have
+                                // cleared its stored secret but can still acknowledge a retry.
                                 match ble_dispatch.send_packet(PacketType::Signaling, &[0x50, 0x03], &raw_ble_sender).await {
                                     Ok(()) => match ble_dispatch.forget_pairing().await {
                                         Ok(()) => {
@@ -942,9 +970,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         PacketType::WifiWake => {
                             if let Ok(wake) = WifiWakePayload::deserialize(&packet.payload) {
-                                let token_matches = active_bulk_token.as_deref()
+                                let token_matches = bulk_wake.active_token.as_deref()
                                     == Some(wake.session_token.as_str());
-                                if wake.reason != "ready" || !token_matches || !waiting_for_bulk_ack {
+                                if wake.reason != "ready" || !token_matches || !bulk_wake.waiting_for_ack {
                                     tracing::warn!("Ignoring stale or unexpected Wi-Fi bulk response");
                                     continue;
                                 }
@@ -953,23 +981,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     continue;
                                 };
                                 let addr = SocketAddr::new(ip, wake.port);
-                                let Some(request) = pending_cloud_fetches.pop_front() else {
+                                let Some(request) = bulk_wake.pending.pop_front() else {
                                     tracing::warn!("Android announced a bulk socket with no pending file request");
                                     continue;
                                 };
                                 let identity = request.identity();
-                                if waiting_for_fetch != Some(identity) {
+                                if bulk_wake.waiting_for_fetch != Some(identity) {
                                     tracing::warn!("Android bulk response did not match the queued Cloud Files request");
-                                    let drive = cloud_drive_dispatch.lock().await;
-                                    let _ = drive.fail_fetch(&request);
-                                    active_bulk_token = None;
-                                    waiting_for_bulk_ack = false;
-                                    waiting_for_fetch = None;
+                                    {
+                                        let drive = cloud_drive_dispatch.lock().await;
+                                        let _ = drive.fail_fetch(&request);
+                                    }
+                                    bulk_wake.active_token = None;
+                                    bulk_wake.waiting_for_ack = false;
+                                    bulk_wake.waiting_for_fetch = None;
+                                    start_next_bulk_wake(
+                                        &mut bulk_wake,
+                                        &ble_dispatch,
+                                        &raw_ble_sender,
+                                        &bulk_event_tx,
+                                        &cloud_drive_dispatch,
+                                    ).await;
                                     continue;
                                 }
                                 let token = wake.session_token;
-                                waiting_for_bulk_ack = false;
-                                waiting_for_fetch = None;
+                                bulk_wake.waiting_for_ack = false;
+                                bulk_wake.waiting_for_fetch = None;
                                 tracing::info!("Android bulk-transfer socket is ready");
                                 ui_for_events.log("⚡ Phone photo transfer is ready");
                                 let (cancel_sender, cancel_receiver) = oneshot::channel();
@@ -1162,8 +1199,12 @@ mod tests {
             offset: 0,
             length: 8192,
         };
+        let removed = remove_fully_cancelled_fetches(&mut pending, &full);
         assert_eq!(
-            remove_fully_cancelled_fetches(&mut pending, &full),
+            removed
+                .iter()
+                .map(CloudFetchRequest::identity)
+                .collect::<Vec<_>>(),
             vec![identity]
         );
         assert!(pending.is_empty());
@@ -1224,6 +1265,75 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn cancelling_an_inflight_bulk_fetch_drops_the_memory_stream_without_completing_data() {
+        use super::bulk_client::fetch_file_chunk_cancellable_on_stream;
+        use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+        use tokio::time::timeout;
+
+        let (mut client_stream, mut server_stream) = duplex(64 * 1024);
+        let challenge = [0xA6; 32];
+        let (request_received_sender, request_received_receiver) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            server_stream.write_all(&challenge).await.unwrap();
+            let mut nonce = [0u8; 12];
+            server_stream.read_exact(&mut nonce).await.unwrap();
+            let mut length = [0u8; 4];
+            server_stream.read_exact(&mut length).await.unwrap();
+            let mut ciphertext = vec![0u8; u32::from_be_bytes(length) as usize];
+            server_stream.read_exact(&mut ciphertext).await.unwrap();
+            request_received_sender.send(()).unwrap();
+
+            let mut byte = [0u8; 1];
+            assert_eq!(server_stream.read(&mut byte).await.unwrap(), 0);
+        });
+        let request = CloudFetchRequest {
+            connection_key: 1,
+            transfer_key: 2,
+            request_key: 3,
+            file_id: "synthetic-media-id".into(),
+            required_offset: 0,
+            required_length: 4096,
+            offset: 0,
+            length: 4096,
+        };
+        let token = "42".repeat(32);
+        let (cancel_sender, cancel_receiver) = oneshot::channel();
+        let fetch = tokio::spawn(async move {
+            let mut received_challenge = [0u8; 32];
+            client_stream
+                .read_exact(&mut received_challenge)
+                .await
+                .unwrap();
+            assert_eq!(received_challenge, challenge);
+            fetch_file_chunk_cancellable_on_stream(
+                &mut client_stream,
+                &received_challenge,
+                &request.file_id,
+                &token,
+                request.offset as u64,
+                request.length,
+                cancel_receiver,
+            )
+            .await
+        });
+
+        timeout(Duration::from_secs(3), request_received_receiver)
+            .await
+            .expect("client should send the encrypted request")
+            .expect("server request signal");
+        cancel_sender.send(()).unwrap();
+        assert!(timeout(Duration::from_secs(3), fetch)
+            .await
+            .expect("cancelled transfer should stop promptly")
+            .unwrap()
+            .is_none());
+        timeout(Duration::from_secs(3), server)
+            .await
+            .expect("server should observe the closed memory stream")
+            .unwrap();
+    }
+
     #[test]
     fn tcp_session_slot_rejects_overlapping_peers_and_reopens_after_disconnect() {
         let slot = Arc::new(Semaphore::new(1));
@@ -1237,7 +1347,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_windows_ble_client_handshake_and_crypto() {
-        let ble_client = Arc::new(BleL2capClient::new(0x112233445566, 0x1001));
+        let ble_client = Arc::new(PairedPeerSession::new(0x112233445566, 0x1001));
         let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
         // 1. Initiate handshake

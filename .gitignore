@@ -1,5 +1,6 @@
 # Rust
 /target/
+.codex-target/
 **/*.rs.bk
 Cargo.lock
 

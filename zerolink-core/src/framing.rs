@@ -213,4 +213,19 @@ mod tests {
         assert_eq!(parsed_frame.header.packet_type, PacketType::Notification);
         assert_eq!(parsed_frame.payload, payload);
     }
+
+    #[test]
+    fn handshake_header_matches_android_wire_header_golden_vector() {
+        let frame = Frame::new(PacketType::Handshake, 0, vec![0; 88]).unwrap();
+        let expected = [
+            0x5a, 0x4c, 0x01, 0x01, 0x00, 0x00, 0x00, 0x58, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0xd6, 0x4c, 0x30, 0x19,
+        ];
+
+        assert_eq!(&frame.serialize()[..HEADER_SIZE], &expected);
+        let parsed = FrameHeader::deserialize(&expected).unwrap();
+        assert_eq!(parsed.packet_type, PacketType::Handshake);
+        assert_eq!(parsed.payload_len, 88);
+        assert_eq!(parsed.sequence, 0);
+    }
 }

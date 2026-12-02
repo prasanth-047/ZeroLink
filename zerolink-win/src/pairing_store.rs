@@ -128,10 +128,17 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock should be after Unix epoch")
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .canonicalize()
+            .expect("canonical workspace root");
+        let root = workspace_root.join(".codex-target").join(format!(
             "zerolink-pairing-store-{}-{unique}",
             std::process::id()
         ));
+        assert!(root.starts_with(&workspace_root));
+        assert!(!root.exists(), "pairing test path must be unique");
         let path = root.join("ZeroLink").join("paired-peer.dat");
         (TestDirectory(root), path)
     }

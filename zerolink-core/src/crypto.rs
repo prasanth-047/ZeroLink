@@ -6,6 +6,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
+use subtle::ConstantTimeEq;
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 
 use crate::error::{Result, ZeroLinkError};
@@ -358,6 +359,11 @@ pub fn pairing_auth_tag(secret: &[u8; KEY_SIZE], label: &[u8], transcript: &[u8]
     tag
 }
 
+/// Compares fixed-size authentication tags without exiting on the first differing byte.
+pub fn constant_time_tag_eq(expected: &[u8; 16], presented: &[u8; 16]) -> bool {
+    bool::from(expected.ct_eq(presented))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,6 +412,18 @@ mod tests {
         assert!(code.chars().all(|c| c.is_ascii_digit()));
         assert_eq!(code, pairing_code(&client, &salt, &server));
         assert_ne!(code, pairing_code(&server, &salt, &client));
+    }
+
+    #[test]
+    fn authentication_tag_comparison_checks_all_bytes() {
+        let expected = [0xA5; 16];
+        assert!(constant_time_tag_eq(&expected, &expected));
+
+        for index in [0, 15] {
+            let mut presented = expected;
+            presented[index] ^= 0x01;
+            assert!(!constant_time_tag_eq(&expected, &presented));
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ import org.zerolink.ble.L2capServer
 import org.zerolink.MainActivity
 import org.zerolink.PairingSecretStore
 import org.zerolink.jni.ZeroLinkNative
+import org.zerolink.protocol.FrameHeaderValidator
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
@@ -35,8 +36,7 @@ class NetworkTransportBridge(
 
     companion object {
         private const val TAG = "ZeroLink.NetworkBridge"
-        const val HEADER_SIZE = 20
-        const val MAGIC = 0x5A4C
+        const val HEADER_SIZE = FrameHeaderValidator.HEADER_SIZE
         const val DEFAULT_PORT = 8989
     }
 
@@ -125,19 +125,14 @@ class NetworkTransportBridge(
         while (isRunning && !clientSocket!!.isClosed) {
             readFully(inStream, headerBuffer, 0, HEADER_SIZE)
 
-            val magic = ByteBuffer.wrap(headerBuffer, 0, 2).order(ByteOrder.BIG_ENDIAN).short.toInt() and 0xFFFF
-            if (magic != MAGIC) {
-                Log.w(TAG, "Invalid magic byte 0x${magic.toString(16)}, terminating connection")
+            val header = FrameHeaderValidator.parse(headerBuffer)
+            if (header == null) {
+                Log.w(TAG, "Invalid frame header, terminating connection")
                 break
             }
 
-            val packetType = headerBuffer[3].toInt() and 0xFF
-            val payloadLen = ByteBuffer.wrap(headerBuffer, 4, 4).order(ByteOrder.BIG_ENDIAN).int
-
-            if (payloadLen < 0 || payloadLen > 16 * 1024 * 1024) {
-                Log.e(TAG, "Invalid payload length: $payloadLen")
-                break
-            }
+            val packetType = header.packetType
+            val payloadLen = header.payloadLength
 
             val payloadBuffer = ByteArray(payloadLen)
             readFully(inStream, payloadBuffer, 0, payloadLen)
@@ -241,8 +236,8 @@ class NetworkTransportBridge(
 
         val replyPayload = replyBuf.array()
         val frameBuf = ByteBuffer.allocate(HEADER_SIZE).order(ByteOrder.BIG_ENDIAN)
-        frameBuf.putShort(0x5A4C.toShort()) // Magic
-        frameBuf.put(1.toByte())           // Version
+        frameBuf.putShort(FrameHeaderValidator.MAGIC.toShort())
+        frameBuf.put(FrameHeaderValidator.PROTOCOL_VERSION.toByte())
         frameBuf.put(L2capServer.PACKET_TYPE_HANDSHAKE.toByte())
         frameBuf.putInt(replyPayload.size)
         frameBuf.putLong(0L)               // Sequence 0

@@ -738,6 +738,57 @@ mod tests {
         assert!(!request.is_fully_cancelled_by(&cancellation(request.identity(), i64::MAX, 2)));
     }
 
+    #[test]
+    fn cancel_fetch_data_callback_forwards_request_identity_and_range() {
+        use super::{cancel_fetch_data_callback, CallbackContext};
+        use std::ffi::c_void;
+        use windows::Win32::Storage::CloudFilters::{
+            CF_CALLBACK_CANCEL_FLAG_IO_ABORTED, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS,
+            CF_CALLBACK_PARAMETERS_0, CF_CALLBACK_PARAMETERS_0_0, CF_CALLBACK_PARAMETERS_0_0_0,
+            CF_CALLBACK_PARAMETERS_0_0_0_0, CF_CONNECTION_KEY,
+        };
+
+        let (event_sender, mut event_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let context = CallbackContext { event_sender };
+        let info = CF_CALLBACK_INFO {
+            ConnectionKey: CF_CONNECTION_KEY(11),
+            CallbackContext: &context as *const CallbackContext as *mut c_void,
+            TransferKey: 22,
+            RequestKey: 33,
+            ..Default::default()
+        };
+        let parameters = CF_CALLBACK_PARAMETERS {
+            ParamSize: std::mem::size_of::<CF_CALLBACK_PARAMETERS>() as u32,
+            Anonymous: CF_CALLBACK_PARAMETERS_0 {
+                Cancel: CF_CALLBACK_PARAMETERS_0_0 {
+                    Flags: CF_CALLBACK_CANCEL_FLAG_IO_ABORTED,
+                    Anonymous: CF_CALLBACK_PARAMETERS_0_0_0 {
+                        FetchData: CF_CALLBACK_PARAMETERS_0_0_0_0 {
+                            FileOffset: 4096,
+                            Length: 8192,
+                        },
+                    },
+                },
+            },
+        };
+
+        unsafe { cancel_fetch_data_callback(&info, &parameters) };
+
+        let Some(CloudFilterEvent::Cancel(cancellation)) = event_receiver.try_recv().ok() else {
+            panic!("cancel callback should send a CloudFilterEvent::Cancel");
+        };
+        assert_eq!(
+            cancellation.identity,
+            CloudFetchIdentity {
+                connection_key: 11,
+                transfer_key: 22,
+                request_key: 33,
+            }
+        );
+        assert_eq!(cancellation.offset, 4096);
+        assert_eq!(cancellation.length, 8192);
+    }
+
     #[tokio::test]
     #[ignore = "requires the Windows Cloud Files API; run explicitly for the local hydration probe"]
     async fn cloud_files_callback_hydrates_a_local_placeholder() {
@@ -851,5 +902,163 @@ mod tests {
         assert_eq!(hydrated_bytes, FILE_SIZE);
         assert!(transfer_count > 0);
         println!("Local Cloud Files hydration passed: {hydrated_bytes} bytes in {transfer_count} range(s).");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Windows Cloud Files API; run explicitly for OS cancellation callback verification"]
+    async fn cloud_files_emits_cancel_fetch_data_when_placeholder_read_is_cancelled() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::AsRawHandle;
+        use tokio::sync::mpsc;
+        use tokio::time::timeout;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::CloudFilters::CfUnregisterSyncRoot;
+        use windows::Win32::System::IO::CancelSynchronousIo;
+
+        const FILE_SIZE: usize = 1024 * 1024;
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .canonicalize()
+            .expect("canonical workspace root");
+        let run_nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after UNIX epoch")
+            .as_nanos();
+        let sync_root = workspace_root.join(".codex-target").join(format!(
+            "cloud-filter-cancel-probe-{}-{run_nonce}",
+            std::process::id()
+        ));
+        assert!(sync_root.starts_with(&workspace_root));
+        assert!(!sync_root.exists(), "probe sync root must be unique");
+
+        let file_id = "zerolink-local-cancel-probe-v1".to_string();
+        let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
+        let mut drive = CloudFilterVirtualDrive::new(sync_root.clone(), event_sender);
+        let mut connected = false;
+        let mut read_thread: Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>> = None;
+        let mut pending_request: Option<CloudFetchRequest> = None;
+
+        let cancellation_result: Result<CloudFetchIdentity, String> = async {
+            drive.register_and_connect()?;
+            connected = true;
+            drive.create_placeholder(
+                "Verification\\cloud-filter-cancel-test.bin",
+                FILE_SIZE as i64,
+                &file_id,
+            )?;
+
+            let file_path = drive
+                .sync_root_path()
+                .join("Verification")
+                .join("cloud-filter-cancel-test.bin");
+            let (started_sender, started_receiver) = std::sync::mpsc::channel();
+            read_thread = Some(std::thread::spawn(move || {
+                let _ = started_sender.send(());
+                std::fs::read(file_path)
+            }));
+            started_receiver
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|error| format!("Placeholder reader did not start: {error}"))?;
+
+            let fetch_event = timeout(Duration::from_secs(15), event_receiver.recv())
+                .await
+                .map_err(|_| "Timed out waiting for a local FETCH_DATA callback".to_string())?
+                .ok_or_else(|| "Cloud Files closed the local fetch channel".to_string())?;
+            let request = match fetch_event {
+                CloudFilterEvent::Fetch(request) => request,
+                CloudFilterEvent::Cancel(_) => {
+                    return Err("Received cancellation before the fetch request".into())
+                }
+            };
+            pending_request = Some(request.clone());
+
+            let thread_handle = read_thread
+                .as_ref()
+                .expect("placeholder reader thread")
+                .as_raw_handle();
+            unsafe { CancelSynchronousIo(HANDLE(thread_handle)) }
+                .map_err(|error| format!("Could not cancel the placeholder read: {error:?}"))?;
+
+            let cancel_event = timeout(Duration::from_secs(15), event_receiver.recv())
+                .await
+                .map_err(|_| "Timed out waiting for CANCEL_FETCH_DATA".to_string())?
+                .ok_or_else(|| "Cloud Files closed the local cancellation channel".to_string())?;
+            let cancellation = match cancel_event {
+                CloudFilterEvent::Cancel(cancellation) => cancellation,
+                CloudFilterEvent::Fetch(_) => {
+                    return Err("Received another fetch instead of CANCEL_FETCH_DATA".into())
+                }
+            };
+            if cancellation.identity != request.identity() {
+                return Err(
+                    "Cancellation callback identified a different Cloud Files request".into(),
+                );
+            }
+            if cancellation.offset < 0 || cancellation.length <= 0 {
+                return Err("Cancellation callback returned an invalid byte range".into());
+            }
+            // The cancel callback tells the provider to stop. Fail the outstanding
+            // fetch as well so Cloud Files can release the blocked placeholder read.
+            drive.fail_fetch(&request)?;
+            Ok(cancellation.identity)
+        }
+        .await;
+
+        if let Some(thread) = read_thread.as_ref() {
+            if !thread.is_finished() {
+                let thread_handle = thread.as_raw_handle();
+                let _ = unsafe { CancelSynchronousIo(HANDLE(thread_handle)) };
+                if let Some(request) = pending_request.as_ref() {
+                    let _ = drive.fail_fetch(request);
+                }
+            }
+        }
+        let read_result: Result<std::io::Result<Vec<u8>>, String> =
+            if let Some(thread) = read_thread.take() {
+                match timeout(
+                    Duration::from_secs(10),
+                    tokio::task::spawn_blocking(move || thread.join()),
+                )
+                .await
+                {
+                    Ok(Ok(Ok(result))) => Ok(result),
+                    Ok(Ok(Err(_))) => Err("placeholder reader panicked".into()),
+                    Ok(Err(error)) => Err(format!("placeholder reader task failed: {error}")),
+                    Err(_) => Err("placeholder reader did not stop after cancellation".into()),
+                }
+            } else {
+                Err("placeholder reader was not started".into())
+            };
+
+        drive.disconnect();
+        drop(drive);
+        let sync_root_wide: Vec<u16> = sync_root
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let unregister_result = unsafe { CfUnregisterSyncRoot(PCWSTR(sync_root_wide.as_ptr())) };
+        if connected {
+            assert!(
+                unregister_result.is_ok(),
+                "Could not unregister cancellation probe sync root: {unregister_result:?}"
+            );
+        }
+        if sync_root.exists() {
+            std::fs::remove_dir_all(&sync_root)
+                .expect("remove only the unique local cancellation probe sync root");
+        }
+
+        let identity = cancellation_result.expect("OS-generated CANCEL_FETCH_DATA callback");
+        assert!(
+            matches!(read_result, Ok(Err(_))),
+            "cancelled placeholder read should stop with an I/O error; got {read_result:?}"
+        );
+        println!(
+            "Cloud Files emitted CANCEL_FETCH_DATA for request {:?}.",
+            identity
+        );
     }
 }

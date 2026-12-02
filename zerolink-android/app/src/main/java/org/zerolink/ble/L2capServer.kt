@@ -12,6 +12,7 @@ import android.content.Context
 import android.os.ParcelUuid
 import android.util.Log
 import org.zerolink.PairingSecretStore
+import org.zerolink.protocol.FrameHeaderValidator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,7 +39,7 @@ class L2capServer(
         const val PACKET_TYPE_HANDSHAKE = 0x01
         const val PACKET_TYPE_CLIPBOARD = 0x04
         const val PACKET_TYPE_WIFI_WAKE = 0x07
-        const val HEADER_SIZE = 20
+        const val HEADER_SIZE = FrameHeaderValidator.HEADER_SIZE
     }
 
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -148,20 +149,14 @@ class L2capServer(
                     // Read fixed 20-byte frame header
                     readFully(inStream, headerBuffer, 0, HEADER_SIZE)
 
-                    val magic = ByteBuffer.wrap(headerBuffer, 0, 2).order(ByteOrder.BIG_ENDIAN).short.toInt() and 0xFFFF
-                    if (magic != 0x5A4C) {
-                        Log.w(TAG, "Invalid magic byte: 0x${magic.toString(16)}, disconnecting")
+                    val header = FrameHeaderValidator.parse(headerBuffer)
+                    if (header == null) {
+                        Log.w(TAG, "Invalid frame header, disconnecting")
                         break
                     }
 
-                    val version = headerBuffer[2].toInt()
-                    val packetType = headerBuffer[3].toInt() and 0xFF
-                    val payloadLen = ByteBuffer.wrap(headerBuffer, 4, 4).order(ByteOrder.BIG_ENDIAN).int
-
-                    if (payloadLen < 0 || payloadLen > 16 * 1024 * 1024) {
-                        Log.e(TAG, "Payload length out of bounds: $payloadLen")
-                        break
-                    }
+                    val packetType = header.packetType
+                    val payloadLen = header.payloadLength
 
                     // Read the payload bytes
                     val payloadBuffer = ByteArray(payloadLen)
@@ -273,8 +268,8 @@ class L2capServer(
         val replyPayload = replyBuf.array()
         // HandshakeReply frame has sequence 0, unencrypted
         val frameBuf = ByteBuffer.allocate(HEADER_SIZE).order(ByteOrder.BIG_ENDIAN)
-        frameBuf.putShort(0x5A4C.toShort()) // Magic
-        frameBuf.put(1.toByte())           // Version
+        frameBuf.putShort(FrameHeaderValidator.MAGIC.toShort())
+        frameBuf.put(FrameHeaderValidator.PROTOCOL_VERSION.toByte())
         frameBuf.put(PACKET_TYPE_HANDSHAKE.toByte())
         frameBuf.putInt(replyPayload.size)
         frameBuf.putLong(0L)               // Sequence 0
